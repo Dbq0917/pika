@@ -29,6 +29,7 @@ from typing import (
     Callable,
     Generator,
     Generic,
+    Iterable,
     NamedTuple,
     Sequence,
     TypeVar,
@@ -1173,6 +1174,21 @@ class ReturnedMessage:
         self.body = body
 
 
+class UnconfirmedMessage(NamedTuple):
+    """
+    A message published in publisher-acknowledgments mode that the broker has not confirmed.
+
+    Retained by `BlockingChannel` so it can be republished, via
+    `BlockingChannel.republish_unconfirmed`, after the channel or connection is lost and reopened.
+    """
+
+    exchange: str
+    routing_key: str
+    body: bytes | str
+    properties: pika.spec.BasicProperties | None
+    mandatory: bool
+
+
 class _ConsumerInfo:
     """Information about an active consumer."""
 
@@ -1337,6 +1353,23 @@ class BlockingChannel:
         # Basic.nack) from broker when delivery confirmations are enabled
         self._message_confirmation_result = _CallbackResult(
             self._OnMessageConfirmationReportArgs)
+
+        # Messages the broker has not confirmed, keyed by the delivery tag
+        # the broker confirms against. Acked ones are removed; nack'ed ones
+        # and ones in flight when the connection drops stay for republication,
+        # so this survives channel close on purpose.
+        self._unconfirmed_messages: dict[int, UnconfirmedMessage] = {}
+
+        # Tags in `_unconfirmed_messages` the broker nack'ed; a multiple-ack
+        # spanning them must not settle them.
+        self._nacked_tags: set[int] = set()
+
+        # Delivery tag the broker will confirm the next publish against; the
+        # broker numbers each channel's publishes from 1.
+        self._next_pub_seq_no = 1
+
+        # Bound on `_unconfirmed_messages`; set by `confirm_delivery`
+        self._max_unconfirmed_messages = 0
 
         # deque of pending events: _ConsumerDeliveryEvt and
         # _ConsumerCancellationEvt objects that will be returned by
@@ -2387,15 +2420,31 @@ class BlockingChannel:
         :raises NackError: raised when a message published in
             publisher-acknowledgements mode is Nack'ed by the broker. See
             `BlockingChannel.confirm_delivery`.
+        :raises UnconfirmedMessagesFullError: raised when the unconfirmed
+            backlog tracked in `unconfirmed_messages` is at the bound passed
+            to `BlockingChannel.confirm_delivery`; the message is neither
+            sent nor dropped
         """
         if self._delivery_confirmation:
             # In publisher-acknowledgments mode
+            unconfirmed_count = len(self._unconfirmed_messages)
+            if unconfirmed_count >= self._max_unconfirmed_messages:
+                # Every publish waits for its own confirm, so no confirm can
+                # arrive while blocked here; a full backlog is refused, not
+                # waited out.
+                raise exceptions.UnconfirmedMessagesFullError(
+                    f'{unconfirmed_count} unconfirmed '
+                    f'message(s); limit is {self._max_unconfirmed_messages}')
+            delivery_tag = self._next_pub_seq_no
             with self._message_confirmation_result:
                 self._impl.basic_publish(exchange=exchange,
                                          routing_key=routing_key,
                                          body=body,
                                          properties=properties,
                                          mandatory=mandatory)
+                self._unconfirmed_messages[delivery_tag] = UnconfirmedMessage(
+                    exchange, routing_key, body, properties, mandatory)
+                self._next_pub_seq_no += 1
 
                 self._flush_output(self._message_confirmation_result.is_ready)
                 conf_method = (
@@ -2434,6 +2483,69 @@ class BlockingChannel:
                                      properties=properties,
                                      mandatory=mandatory)
             self._flush_output()
+
+    @property
+    def unconfirmed_messages(self) -> tuple[UnconfirmedMessage, ...]:
+        """
+        Messages published in publisher-acknowledgments mode that the broker has not confirmed,
+        oldest first.
+
+        Nack'ed messages and messages in flight when the channel or connection was lost are
+        included; messages the broker acked are not. The list survives the channel closing, so after
+        reconnecting it can be republished on the new channel with `republish_unconfirmed`.
+        """
+        return tuple(
+            msg for _, msg in sorted(self._unconfirmed_messages.items()))
+
+    def republish_unconfirmed(self,
+                              messages: Iterable[UnconfirmedMessage] |
+                              None = None) -> None:
+        """
+        Republish unconfirmed messages, oldest first, waiting for each one's confirm like
+        `basic_publish` does.
+
+        With no argument, republishes this channel's own `unconfirmed_messages`, retiring each
+        original entry as its republication is registered so the backlog does not count it twice.
+        Pass another channel's `unconfirmed_messages` to republish on this channel after the
+        original channel or its connection was lost; delivery tags restart at 1 on a new channel, so
+        each message is registered afresh and settled by this channel's confirms.
+
+        :param messages: the messages to republish; defaults to this channel's own unconfirmed
+            backlog
+        """
+        if messages is None:
+            for old_tag, msg in sorted(self._unconfirmed_messages.items()):
+                if old_tag not in self._unconfirmed_messages:
+                    # Settled by a multiple-ack during this republication
+                    continue
+                # Retire the original registration up front so the
+                # republication does not count twice against the backlog
+                # bound.
+                del self._unconfirmed_messages[old_tag]
+                was_nacked = old_tag in self._nacked_tags
+                self._nacked_tags.discard(old_tag)
+                next_seq_no = self._next_pub_seq_no
+                try:
+                    self.basic_publish(msg.exchange,
+                                       msg.routing_key,
+                                       msg.body,
+                                       properties=msg.properties,
+                                       mandatory=msg.mandatory)
+                except BaseException:
+                    if self._next_pub_seq_no == next_seq_no:
+                        # Never registered with the broker's sequence, so
+                        # restore it rather than lose it.
+                        self._unconfirmed_messages[old_tag] = msg
+                        if was_nacked:
+                            self._nacked_tags.add(old_tag)
+                    raise
+        else:
+            for msg in messages:
+                self.basic_publish(msg.exchange,
+                                   msg.routing_key,
+                                   msg.body,
+                                   properties=msg.properties,
+                                   mandatory=msg.mandatory)
 
     def basic_qos(self,
                   prefetch_size: int = 0,
@@ -2495,12 +2607,17 @@ class BlockingChannel:
         self._impl.basic_reject(delivery_tag=delivery_tag, requeue=requeue)
         self._flush_output()
 
-    def confirm_delivery(self) -> None:
+    def confirm_delivery(self, max_unconfirmed_messages: int = 1000) -> None:
         """
         Turn on RabbitMQ-proprietary Confirm mode in the channel.
 
         For more information see:
             https://www.rabbitmq.com/confirms.html
+
+        :param max_unconfirmed_messages: bound on the messages tracked in
+            `unconfirmed_messages`; once reached, `basic_publish` raises
+            `pika.exceptions.UnconfirmedMessagesFullError` rather than
+            publishing more
         """
         if self._delivery_confirmation:
             LOGGER.error(
@@ -2510,17 +2627,49 @@ class BlockingChannel:
 
         with _CallbackResult[None]() as select_ok_result:
             self._impl.confirm_delivery(
-                ack_nack_callback=self._message_confirmation_result.
-                set_value_once,
+                ack_nack_callback=self._on_message_confirmation,
                 callback=select_ok_result.signal_once)
 
             self._flush_output(select_ok_result.is_ready)
 
         self._delivery_confirmation = True
+        self._max_unconfirmed_messages = max_unconfirmed_messages
 
         # Unroutable messages returned after this point will be in the context
         # of publisher acknowledgments
         self._impl.add_on_return_callback(self._on_puback_message_returned)
+
+    def _on_message_confirmation(self, method_frame: pika.frame.Method) -> None:
+        """
+        Handle a Basic.Ack or Basic.Nack from the broker: settle the confirmed messages in
+        `_unconfirmed_messages` and pass the report to the waiting `basic_publish`.
+
+        :param method_frame: method frame carrying `pika.spec.Basic.Ack` or `pika.spec.Basic.Nack`
+        """
+        method = method_frame.method
+        if isinstance(method, pika.spec.Basic.Ack):
+            if method.multiple:
+                settled = [
+                    tag for tag in self._unconfirmed_messages
+                    if tag not in self._nacked_tags and
+                    (method.delivery_tag == 0 or tag <= method.delivery_tag)
+                ]
+                for tag in settled:
+                    del self._unconfirmed_messages[tag]
+            else:
+                self._unconfirmed_messages.pop(method.delivery_tag, None)
+                self._nacked_tags.discard(method.delivery_tag)
+        else:
+            # Nack'ed messages stay in `_unconfirmed_messages` for
+            # republication; a later multiple-ack must not settle them.
+            if method.multiple:
+                self._nacked_tags.update(
+                    tag for tag in self._unconfirmed_messages
+                    if method.delivery_tag == 0 or tag <= method.delivery_tag)
+            else:
+                if method.delivery_tag in self._unconfirmed_messages:
+                    self._nacked_tags.add(method.delivery_tag)
+        self._message_confirmation_result.set_value_once(method_frame)
 
     def exchange_declare(
         self,

@@ -327,6 +327,19 @@ class NackError(AMQPChannelError):
         return f'{self.__class__.__name__}: {len(self.messages)} unroutable messages returned by broker'
 
 
+class UnconfirmedMessagesFullError(AMQPChannelError):
+    """
+    The channel's unconfirmed-message backlog is at its bound, so the publish was refused.
+
+    Used by BlockingChannel.
+
+    `BlockingChannel.basic_publish` raises this in publisher-acknowledgements mode once the
+    messages published but not yet confirmed by the broker reach the bound passed to
+    `BlockingChannel.confirm_delivery`. The message is neither sent nor silently dropped; the
+    caller still holds it and can retry after the backlog drains.
+    """
+
+
 class InvalidChannelNumber(AMQPError):
 
     @override

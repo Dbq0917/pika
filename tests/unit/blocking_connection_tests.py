@@ -2,6 +2,7 @@
 
 import sys
 import unittest
+from collections import deque
 from unittest import mock
 from unittest.mock import patch
 
@@ -24,6 +25,10 @@ class SelectConnectionTemplate(
     # level so spec_set exposes them.
     _channels = {}  # noqa: RUF012
     _transport = None
+
+
+class ChannelImplTemplate(pika.channel.Channel):
+    channel_number = 1
 
 
 class BlockingConnectionTests(unittest.TestCase):
@@ -534,3 +539,67 @@ class BlockingConnectionTests(unittest.TestCase):
             select_connection_class_mock)
         impl_mock.publisher_confirms = True
         self.assertIs(connection.publisher_confirms_supported, True)
+
+    def test_confirm_delivery_republishes_only_unconfirmed_after_reopen(self):
+        connection = mock.Mock(spec=blocking_connection.BlockingConnection)
+        # Scripted broker answers, one per `_flush_output` a publish waits in.
+        confirms = deque()
+        connection._flush_output.side_effect = (
+            lambda *_args: confirms.popleft()() if confirms else None)
+
+        def open_channel():
+            impl_mock = mock.Mock(spec=ChannelImplTemplate,
+                                  is_closing=False,
+                                  is_closed=False,
+                                  is_open=True)
+            return blocking_connection.BlockingChannel(impl_mock,
+                                                       connection), impl_mock
+
+        channel1, impl1 = open_channel()
+        channel1.confirm_delivery(max_unconfirmed_messages=2)
+        ack_nack = impl1.confirm_delivery.call_args[1]['ack_nack_callback']
+
+        confirms.append(lambda: ack_nack(
+            pika.frame.Method(1, pika.spec.Basic.Ack(delivery_tag=1))))
+        channel1.basic_publish('exchange', 'key.1', b'one')
+
+        confirms.append(lambda: ack_nack(
+            pika.frame.Method(1, pika.spec.Basic.Nack(delivery_tag=2))))
+        with self.assertRaises(pika.exceptions.NackError):
+            channel1.basic_publish('exchange', 'key.2', b'two')
+
+        def drop_connection():
+            raise pika.exceptions.StreamLostError('broker restarted')
+
+        confirms.append(drop_connection)
+        with self.assertRaises(pika.exceptions.StreamLostError):
+            channel1.basic_publish('exchange', 'key.3', b'three')
+
+        # The backlog is at the bound, so a new publish is refused rather
+        # than sent or silently dropped.
+        with self.assertRaises(pika.exceptions.UnconfirmedMessagesFullError):
+            channel1.basic_publish('exchange', 'key.4', b'four')
+        self.assertEqual(impl1.basic_publish.call_count, 3)
+
+        self.assertEqual(channel1.unconfirmed_messages,
+                         (blocking_connection.UnconfirmedMessage(
+                             'exchange', 'key.2', b'two', None, False),
+                          blocking_connection.UnconfirmedMessage(
+                              'exchange', 'key.3', b'three', None, False)))
+
+        channel2, impl2 = open_channel()
+        channel2.confirm_delivery()
+        ack_nack2 = impl2.confirm_delivery.call_args[1]['ack_nack_callback']
+        confirms.append(lambda: ack_nack2(
+            pika.frame.Method(1, pika.spec.Basic.Ack(delivery_tag=1))))
+        confirms.append(lambda: ack_nack2(
+            pika.frame.Method(1, pika.spec.Basic.Ack(delivery_tag=2))))
+
+        channel2.republish_unconfirmed(channel1.unconfirmed_messages)
+
+        # The acked first message is not sent again, and the nack'ed and
+        # connection-lost ones go out in their original order.
+        self.assertEqual(
+            [call[1]['body'] for call in impl2.basic_publish.call_args_list],
+            [b'two', b'three'])
+        self.assertEqual(channel2.unconfirmed_messages, ())
