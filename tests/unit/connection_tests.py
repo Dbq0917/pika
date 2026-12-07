@@ -1582,12 +1582,56 @@ class ConnectionTests(unittest.TestCase):
                                      method=method,
                                      content=(props, body))
 
+        # The default batch hook falls back to one `_adapter_emit_data` per frame, so the counters
+        # still count frames even though an adapter emits them in one transport write.
         frames_sent = _adapter_emit_data.call_count
         bytes_sent = sum(
             len(call[0][0]) for call in _adapter_emit_data.call_args_list)
 
         self.assertEqual(self.connection.frames_sent, frames_sent)
         self.assertEqual(self.connection.bytes_sent, bytes_sent)
+
+    @mock.patch.object(ConstructibleConnection,
+                       '_adapter_emit_data_batch',
+                       spec_set=connection.Connection._adapter_emit_data_batch)
+    @mock.patch.object(ConstructibleConnection,
+                       '_adapter_emit_data',
+                       spec_set=connection.Connection._adapter_emit_data)
+    def test_send_message_emits_all_frames_in_one_batch_with_per_frame_counters(
+            self, _adapter_emit_data, _adapter_emit_data_batch):
+        self.connection._body_max_length = 10000
+        method = spec.Basic.Publish(exchange='my-exchange',
+                                    routing_key='my-route')
+        props = spec.BasicProperties()
+        body = b'b' * 1000000
+
+        self.connection._send_method(channel_number=1,
+                                     method=method,
+                                     content=(props, body))
+
+        _adapter_emit_data.assert_not_called()
+        _adapter_emit_data_batch.assert_called_once()
+        batched = _adapter_emit_data_batch.call_args[0][0]
+        expected_frame_count = 2 + 100  # method, header, and 100 body frames
+        self.assertEqual(len(batched), expected_frame_count)
+        self.assertTrue(all(isinstance(f, bytes) for f in batched))
+        self.assertEqual(self.connection.frames_sent, expected_frame_count)
+        self.assertEqual(self.connection.bytes_sent,
+                         sum(len(f) for f in batched))
+
+    @mock.patch.object(ConstructibleConnection,
+                       '_adapter_emit_data_batch',
+                       spec_set=connection.Connection._adapter_emit_data_batch)
+    def test_single_frame_still_goes_through_the_batch_hook(
+            self, _adapter_emit_data_batch):
+        self.connection._send_method(channel_number=1,
+                                     method=spec.Channel.CloseOk())
+
+        _adapter_emit_data_batch.assert_called_once()
+        batched = _adapter_emit_data_batch.call_args[0][0]
+        self.assertEqual(len(batched), 1)
+        self.assertEqual(self.connection.frames_sent, 1)
+        self.assertEqual(self.connection.bytes_sent, len(batched[0]))
 
     @mock.patch.object(ConstructibleConnection,
                        '_adapter_emit_data',

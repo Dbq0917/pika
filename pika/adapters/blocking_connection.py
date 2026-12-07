@@ -365,6 +365,13 @@ class BlockingConnection:
     class _OnChannelOpenedArgs(NamedTuple):
         channel: Any
 
+    # Most bytes a `basic_publish` may leave buffered in the transport without forcing a flush.
+    # Below this, back-to-back publishes stay queued so one writable event coalesces them into a
+    # single socket write instead of draining each message's frames on its own. It stays a fraction
+    # of the transport's 256 KiB high-water mark, so a publisher that never flushes still hands the
+    # socket a steady stream and cannot grow the backlog without bound.
+    _PUBLISH_FLUSH_BUDGET_BYTES = 128 * 1024
+
     def __init__(
             self,
             parameters: pika.connection.Parameters |
@@ -559,7 +566,9 @@ class BlockingConnection:
 
         return error
 
-    def _flush_output(self, *waiters: Callable[[], bool]) -> None:
+    def _flush_output(self,
+                      *waiters: Callable[[], bool],
+                      allow_buffered: bool = False) -> None:
         """
         Flush output and process input while waiting for any of the given callbacks to return true.
         The wait is aborted upon connection-close. Otherwise, processing continues until the output
@@ -568,6 +577,9 @@ class BlockingConnection:
 
         :param waiters: sequence of zero or more callables taking no args and returning true when
             it's time to stop processing. Their results are OR'ed together.
+        :param allow_buffered: when true and there are no waiters, return with published frames
+            still queued inside the buffering budget instead of draining them, so back-to-back
+            publishes coalesce into fewer socket writes. Every waiter-bearing call still drains.
         :raises Exception: exceptions passed by impl if opening of connection fails or connection
             closes.
         """
@@ -577,14 +589,26 @@ class BlockingConnection:
         # Conditions for terminating the processing loop:
         #   connection closed
         #         OR
-        #   empty outbound buffer and no waiters
+        #   a waiter-less publish still inside its buffering budget
         #         OR
-        #   empty outbound buffer and any waiter is ready
+        #   empty outbound buffer and no waiters, or any waiter is ready
+        def output_is_drained() -> bool:
+            return (not self._impl._transport or
+                    self._impl._get_write_buffer_size() == 0)
+
+        def within_publish_budget() -> bool:
+            # The opt-in only applies to a waiter-less publish. Any waiter (a confirmation or a
+            # synchronous RPC) must drain before it returns, even if the bytes fit the budget.
+            return (allow_buffered and not waiters and
+                    self._impl._transport is not None and
+                    self._impl._get_write_buffer_size()
+                    <= self._PUBLISH_FLUSH_BUDGET_BYTES)
+
         def is_done() -> bool:
-            return (self._closed_result.ready or
-                    ((not self._impl._transport or
-                      self._impl._get_write_buffer_size() == 0) and
-                     (not waiters or any(ready() for ready in waiters))))
+            if self._closed_result.ready or within_publish_budget():
+                return True
+            return (output_is_drained() and
+                    (not waiters or any(ready() for ready in waiters)))
 
         # Process I/O until our completion condition is satisfied
         while not is_done():
@@ -1428,7 +1452,9 @@ class BlockingChannel:
 
     _ALWAYS_READY_WAITERS = ((lambda: True),)
 
-    def _flush_output(self, *waiters: Callable[[], bool]) -> None:
+    def _flush_output(self,
+                      *waiters: Callable[[], bool],
+                      allow_buffered: bool = False) -> None:
         """
         Flush output and process input while waiting for any of the given callbacks to return true.
         The wait is aborted upon channel-close or connection-close. Otherwise, processing continues
@@ -1438,14 +1464,23 @@ class BlockingChannel:
         :param waiters: sequence of zero or more callables taking no args and returning true when
             it's time to stop processing. Their results are OR'ed together. An empty sequence is
             treated as equivalent to a waiter always returning true.
+        :param allow_buffered: forward to `BlockingConnection._flush_output`; the publish paths use
+            it so a burst stays buffered within the budget and coalesces into fewer writes.
         """
         if self.is_closed:
             self._impl._raise_if_not_open()
 
-        if not waiters:
+        if not waiters and not allow_buffered:
             waiters = self._ALWAYS_READY_WAITERS
 
-        self._connection._flush_output(lambda: self.is_closed, *waiters)
+        if allow_buffered and not waiters:
+            # A waiter-less publish buffers within the budget without the is_closed guard waiter,
+            # so the connection layer sees no waiters and may return before the buffer drains.
+            self._connection._flush_output(allow_buffered=True)
+        else:
+            self._connection._flush_output(lambda: self.is_closed,
+                                           *waiters,
+                                           allow_buffered=allow_buffered)
 
         if self.is_closed and isinstance(self._closing_reason,
                                          exceptions.ChannelClosedByBroker):
@@ -2433,7 +2468,7 @@ class BlockingChannel:
                                      body=body,
                                      properties=properties,
                                      mandatory=mandatory)
-            self._flush_output()
+            self._flush_output(allow_buffered=True)
 
     def basic_qos(self,
                   prefetch_size: int = 0,

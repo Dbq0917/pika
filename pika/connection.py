@@ -1716,6 +1716,19 @@ class Connection(abc.ABC):
         :param data:
         """
 
+    def _adapter_emit_data_batch(self, data_list: Sequence[bytes]) -> None:
+        """
+        Take ownership of several marshaled frames and send them as one write.
+
+        Default adapters buffer the frames together so the transport coalesces them into a single
+        socket write; an adapter whose transport has no coalescing overrides this to join them. The
+        frames stay separate objects, so a large body frame is never copied just to batch it.
+
+        :param data_list: Non-empty marshaled frames, in sending order
+        """
+        for data in data_list:
+            self._adapter_emit_data(data)
+
     def _add_channel_callbacks(self, channel_number: int) -> None:
         """
         Add the appropriate callbacks for the specified channel number.
@@ -2652,11 +2665,11 @@ class Connection(abc.ABC):
     def _output_marshaled_frames(self,
                                  marshaled_frames: Sequence[bytes]) -> None:
         """
-        Output list of marshaled frames to buffer and update stats.
+        Output marshaled frames in one adapter write and update stats per frame.
 
         :param marshaled_frames: A list of frames marshaled to bytes
         """
         for marshaled_frame in marshaled_frames:
             self.bytes_sent += len(marshaled_frame)
             self.frames_sent += 1
-            self._adapter_emit_data(marshaled_frame)
+        self._adapter_emit_data_batch(marshaled_frames)

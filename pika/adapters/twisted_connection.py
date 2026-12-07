@@ -14,7 +14,7 @@ import functools
 import logging
 import warnings
 from collections import namedtuple
-from typing import TYPE_CHECKING, Any, Callable
+from typing import TYPE_CHECKING, Any, Callable, Sequence
 
 import twisted.internet.base
 import twisted.python.failure
@@ -1177,6 +1177,17 @@ class _TwistedConnectionAdapter(pika.connection.Connection):
         """
         assert self._transport is not None
         self._transport.write(data)  # type: ignore[call-arg, misc]
+
+    @override
+    def _adapter_emit_data_batch(self, data_list: Sequence[bytes]) -> None:
+        """
+        Twisted's transport has no coalescing, so join the frames into one write.
+
+        :param data_list: Raw frame bytes, in sending order
+        """
+        assert self._transport is not None
+        self._transport.write(
+            b''.join(data_list))  # type: ignore[call-arg, misc]
 
     def connection_made(
             self, transport: twisted.internet.interfaces.ITransport) -> None:

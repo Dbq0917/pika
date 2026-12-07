@@ -10,7 +10,7 @@ import numbers
 import os
 import socket
 import ssl
-from typing import TYPE_CHECKING, Any, Callable, cast
+from typing import TYPE_CHECKING, Any, Callable, Sequence, cast
 
 import pika._utils
 import pika.diagnostic_utils
@@ -783,6 +783,41 @@ class _AsyncTransportBase(AbstractStreamTransport):
             if self._protocol is not None:
                 self._protocol.pause_writing()
 
+    def _buffer_tx_data_sequence(self, data_list: Sequence[bytes]) -> None:
+        """
+        Buffer several chunks in one step, without joining them into one object.
+
+        Buffering a publish's method, header and body frames together lets one writable event
+        coalesce them into one socket write; keeping each frame as its own chunk means a large
+        body frame is not copied to batch it.
+
+        :param data_list: Non-empty sequence of non-empty chunks, in sending order
+        :raises ValueError: if called with an empty sequence or an empty chunk
+        """
+        if not data_list:
+            raise ValueError('write_sequence() called with no data')
+        for data in data_list:
+            if not data:
+                _LOGGER.error(
+                    'write_sequence() called with empty data: state=%s; %s',
+                    self._state, self._sock)
+                raise ValueError(
+                    f'write_sequence() called with empty data {data!r}')
+
+        if self._state != self._STATE_ACTIVE:
+            _LOGGER.debug(
+                'Ignoring write_sequence() called during inactive state: '
+                'state=%s; %s', self._state, self._sock)
+            return
+
+        self._tx_buffers.extend(data_list)
+        self._tx_buffered_byte_count += sum(len(data) for data in data_list)
+        if (not self._writing_paused and
+                self._tx_buffered_byte_count > self._WRITE_HIGH_WATER_BYTES):
+            self._writing_paused = True
+            if self._protocol is not None:
+                self._protocol.pause_writing()
+
     def _consume(self) -> None:
         """
         Utility method for use by subclasses to ingest data from socket and dispatch it to
@@ -1067,6 +1102,30 @@ class _AsyncPlaintextTransport(_AsyncTransportBase):
             self._nbio.set_writer(self._sock.fileno(), self._on_socket_writable)
             _LOGGER.debug('Turned on writability watcher: %s', self._sock)
 
+    @override
+    def write_sequence(self, data_list: Sequence[bytes]) -> None:
+        """
+        Buffer the given chunks until they can be sent asynchronously.
+
+        :param data_list: Non-empty chunks, in sending order
+        :raises ValueError: if called with an empty sequence or an empty chunk
+        """
+        if self._state != self._STATE_ACTIVE:
+            _LOGGER.debug(
+                'Ignoring write_sequence() called during inactive state: '
+                'state=%s; %s', self._state, self._sock)
+            return
+
+        tx_buffer_was_empty = self.get_write_buffer_size() == 0
+
+        self._buffer_tx_data_sequence(data_list)
+
+        if tx_buffer_was_empty:
+            assert self._nbio is not None
+            assert self._sock is not None
+            self._nbio.set_writer(self._sock.fileno(), self._on_socket_writable)
+            _LOGGER.debug('Turned on writability watcher: %s', self._sock)
+
     @_log_exceptions
     def _on_socket_readable(self) -> None:
         """
@@ -1203,6 +1262,31 @@ class _AsyncSSLTransport(_AsyncTransportBase):
         tx_buffer_was_empty = self.get_write_buffer_size() == 0
 
         self._buffer_tx_data(data)
+
+        if tx_buffer_was_empty and self._ssl_writable_action is None:
+            self._ssl_writable_action = self._produce
+            assert self._nbio is not None
+            assert self._sock is not None
+            self._nbio.set_writer(self._sock.fileno(), self._on_socket_writable)
+            _LOGGER.debug('Turned on writability watcher: %s', self._sock)
+
+    @override
+    def write_sequence(self, data_list: Sequence[bytes]) -> None:
+        """
+        Buffer the given chunks until they can be sent asynchronously.
+
+        :param data_list: Non-empty chunks, in sending order
+        :raises ValueError: if called with an empty sequence or an empty chunk
+        """
+        if self._state != self._STATE_ACTIVE:
+            _LOGGER.debug(
+                'Ignoring write_sequence() called during inactive state: '
+                'state=%s; %s', self._state, self._sock)
+            return
+
+        tx_buffer_was_empty = self.get_write_buffer_size() == 0
+
+        self._buffer_tx_data_sequence(data_list)
 
         if tx_buffer_was_empty and self._ssl_writable_action is None:
             self._ssl_writable_action = self._produce

@@ -445,6 +445,93 @@ class TransportWriteBatchTests(unittest.TestCase):
                 self.assertEqual(transport.get_write_buffer_size(), 0)
 
 
+class TransportWriteSequenceTests(unittest.TestCase):
+    """`write_sequence` buffers a publish's frames once and coalesces them into one write."""
+
+    DEFAULT_SNDBUF = 2626560
+
+    def make_transport(self, transport_class, sock_spec):
+        self.sock = mock.Mock(spec=sock_spec)
+        self.sock.getsockopt.return_value = self.DEFAULT_SNDBUF
+        self.protocol = mock.Mock()
+        self.nbio = mock.Mock()
+        return transport_class(self.sock, self.protocol, self.nbio)
+
+    def _spec(self, transport_class):
+        return (ssl.SSLSocket if transport_class
+                is io_services_utils._AsyncSSLTransport else socket.socket)
+
+    def test_one_writer_registration_for_the_whole_sequence(self):
+        for cls in (io_services_utils._AsyncPlaintextTransport,
+                    io_services_utils._AsyncSSLTransport):
+            with self.subTest(transport=cls.__name__):
+                transport = self.make_transport(cls, self._spec(cls))
+                frames = [b'method', b'header', b'body']
+
+                transport.write_sequence(frames)
+
+                self.assertEqual(self.nbio.set_writer.call_count, 1)
+                self.assertEqual(transport.get_write_buffer_size(),
+                                 sum(len(f) for f in frames))
+
+    def test_sequence_is_sent_in_order_as_one_coalesced_write(self):
+        transport = self.make_transport(
+            io_services_utils._AsyncPlaintextTransport, socket.socket)
+        frames = [b'm' * 8, b'h' * 22, b'b' * 1034]
+
+        transport.write_sequence(frames)
+        self.sock.send.side_effect = lambda data: len(data)
+        transport._on_socket_writable()
+
+        self.sock.send.assert_called_once_with(b''.join(frames))
+        self.assertEqual(transport.get_write_buffer_size(), 0)
+
+    def test_sequence_keeps_each_frame_as_its_own_object_without_copying(self):
+        transport = self.make_transport(
+            io_services_utils._AsyncPlaintextTransport, socket.socket)
+        large_body = pika.frame.Body(1, b'x' * (128 * 1024 - 8)).marshal()
+        frames = [b'method', b'header', large_body]
+
+        transport.write_sequence(frames)
+
+        # The large frame stays the queued object; batching must not join it into a new bytes.
+        self.assertIs(transport._tx_buffers[2], large_body)
+        self.assertEqual(transport.get_write_buffer_size(),
+                         sum(len(f) for f in frames))
+
+    def test_empty_sequence_or_empty_chunk_is_rejected(self):
+        transport = self.make_transport(
+            io_services_utils._AsyncPlaintextTransport, socket.socket)
+        with self.assertRaises(ValueError):
+            transport.write_sequence([])
+        with self.assertRaises(ValueError):
+            transport.write_sequence([b'ok', b''])
+
+    def test_sequence_accumulates_without_re_registering_the_writer(self):
+        transport = self.make_transport(
+            io_services_utils._AsyncPlaintextTransport, socket.socket)
+
+        transport.write_sequence([b'a', b'b'])
+        transport.write_sequence([b'c', b'd'])
+
+        self.assertEqual(self.nbio.set_writer.call_count, 1)
+        self.sock.send.side_effect = lambda data: len(data)
+        transport._on_socket_writable()
+        self.sock.send.assert_called_once_with(b'abcd')
+
+    def test_tls_sequence_coalesces_into_one_write_and_keeps_order(self):
+        transport = self.make_transport(io_services_utils._AsyncSSLTransport,
+                                        ssl.SSLSocket)
+        frames = [b'm' * 8, b'h' * 22, b'b' * 1034]
+
+        transport.write_sequence(frames)
+        self.sock.send.side_effect = lambda data: len(data)
+        transport._on_socket_writable()
+
+        self.sock.send.assert_called_once_with(b''.join(frames))
+        self.assertEqual(transport.get_write_buffer_size(), 0)
+
+
 class WriteFlowControlTests(unittest.TestCase):
     """The transport pauses and resumes writing at its watermarks (#1859)."""
 

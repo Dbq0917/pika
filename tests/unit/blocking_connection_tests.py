@@ -143,6 +143,114 @@ class BlockingConnectionTests(unittest.TestCase):
                   'SelectConnection',
                   spec_set=SelectConnectionTemplate,
                   is_closed=False)
+    def test_flush_output_returns_inside_budget_without_polling(
+            self, select_connection_class_mock):
+        impl_mock = select_connection_class_mock.return_value
+        with mock.patch.object(blocking_connection.BlockingConnection,
+                               '_create_connection',
+                               return_value=impl_mock):
+            connection = blocking_connection.BlockingConnection(None)
+
+        transport_mock = mock.NonCallableMock(
+            spec_set=nbio_interface.AbstractStreamTransport)
+        connection._impl._transport = transport_mock
+        connection._impl._get_write_buffer_size = mock.Mock(
+            return_value=connection._PUBLISH_FLUSH_BUDGET_BYTES)
+
+        connection._flush_output(allow_buffered=True)
+
+        # Within budget the publish returns without running the ioloop, so the frames stay queued
+        # for the next publish to share a socket write.
+        impl_mock.ioloop.poll.assert_not_called()
+
+    @patch.object(blocking_connection.select_connection,
+                  'SelectConnection',
+                  spec_set=SelectConnectionTemplate,
+                  is_closed=False)
+    def test_flush_output_drains_once_buffered_bytes_exceed_budget(
+            self, select_connection_class_mock):
+        impl_mock = select_connection_class_mock.return_value
+        with mock.patch.object(blocking_connection.BlockingConnection,
+                               '_create_connection',
+                               return_value=impl_mock):
+            connection = blocking_connection.BlockingConnection(None)
+
+        transport_mock = mock.NonCallableMock(
+            spec_set=nbio_interface.AbstractStreamTransport)
+        connection._impl._transport = transport_mock
+        # within_publish_budget reads first (over budget), then output_is_drained reads again;
+        # the poll drains the buffer to zero for the next iteration.
+        connection._impl._get_write_buffer_size = mock.Mock(side_effect=[
+            connection._PUBLISH_FLUSH_BUDGET_BYTES +
+            1, connection._PUBLISH_FLUSH_BUDGET_BYTES + 1, 0, 0
+        ])
+
+        connection._flush_output(allow_buffered=True)
+
+        impl_mock.ioloop.poll.assert_called_once()
+
+    @patch.object(blocking_connection.select_connection,
+                  'SelectConnection',
+                  spec_set=SelectConnectionTemplate,
+                  is_closed=False)
+    def test_flush_output_with_a_waiter_ignores_buffered_budget(
+            self, select_connection_class_mock):
+        impl_mock = select_connection_class_mock.return_value
+        with mock.patch.object(blocking_connection.BlockingConnection,
+                               '_create_connection',
+                               return_value=impl_mock):
+            connection = blocking_connection.BlockingConnection(None)
+
+        transport_mock = mock.NonCallableMock(
+            spec_set=nbio_interface.AbstractStreamTransport)
+        connection._impl._transport = transport_mock
+        # A waiter is present, so the buffered budget is irrelevant; each poll drains the buffer.
+        buffered = {'size': 10}
+        connection._impl.ioloop.poll.side_effect = (
+            lambda: buffered.__setitem__('size', 0))
+
+        def drain_on_poll():
+            return buffered['size']
+
+        connection._impl._get_write_buffer_size = mock.Mock(
+            side_effect=drain_on_poll)
+
+        connection._flush_output(lambda: True, allow_buffered=True)
+
+        impl_mock.ioloop.poll.assert_called_once()
+
+    @patch.object(blocking_connection.select_connection,
+                  'SelectConnection',
+                  spec_set=SelectConnectionTemplate,
+                  is_closed=False)
+    def test_buffered_publish_surfaces_a_close_on_the_next_call(
+            self, select_connection_class_mock):
+        impl_mock = select_connection_class_mock.return_value
+        with mock.patch.object(blocking_connection.BlockingConnection,
+                               '_create_connection',
+                               return_value=impl_mock):
+            connection = blocking_connection.BlockingConnection(None)
+
+        transport_mock = mock.NonCallableMock(
+            spec_set=nbio_interface.AbstractStreamTransport)
+        connection._impl._transport = transport_mock
+        connection._impl._get_write_buffer_size = mock.Mock(return_value=10)
+
+        # Inside the budget the buffered publish returns without polling, so it cannot observe a
+        # close that has not happened yet.
+        connection._flush_output(allow_buffered=True)
+        impl_mock.ioloop.poll.assert_not_called()
+
+        # The close guard at entry still makes the following call fail instead of silently
+        # succeeding, even though the waiter-less path carries no is_closed waiter.
+        impl_mock.is_closed = True
+        with self.assertRaises(pika.exceptions.ConnectionWrongStateError):
+            connection._flush_output(allow_buffered=True)
+
+    @patch.object(blocking_connection.select_connection,
+                  'SelectConnection',
+                  spec_set=SelectConnectionTemplate,
+                  is_closed=False)
     def test_flush_output_user_initiated_close(self,
                                                select_connection_class_mock):
         impl_mock = select_connection_class_mock.return_value

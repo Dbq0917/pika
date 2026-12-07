@@ -15,7 +15,7 @@ testing and lessening the maintenance burden.
 from __future__ import annotations
 
 import abc
-from typing import TYPE_CHECKING, Any, Callable
+from typing import TYPE_CHECKING, Any, Callable, Sequence
 
 if TYPE_CHECKING:
     import socket
@@ -422,6 +422,18 @@ class AbstractStreamTransport(abc.ABC):
         :raises ValueError: if called with empty data
         :raises Exception: Exception-based exception on error
         """
+
+    def write_sequence(self, data_list: Sequence[bytes]) -> None:
+        """
+        Buffer several chunks in one step, in sending order, without copying
+        them into a single object.
+
+        :param data_list: Non-empty sequence of non-empty chunks
+        :raises ValueError: if called with an empty sequence or an empty chunk
+        :raises Exception-based exception on error
+        """
+        for data in data_list:
+            self.write(data)
 
     @abc.abstractmethod
     def get_write_buffer_size(self) -> int:

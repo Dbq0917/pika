@@ -413,6 +413,16 @@ class BaseConnection(connection.Connection):
         assert self._transport is not None
         self._transport.write(data)
 
+    @override
+    def _adapter_emit_data_batch(self, data_list: Sequence[bytes]) -> None:
+        """
+        Take ownership of the frames and buffer them as one transport write.
+
+        :param data_list: Non-empty marshaled frames, in sending order
+        """
+        assert self._transport is not None
+        self._transport.write_sequence(data_list)
+
     def _proto_connection_made(
             self, transport: nbio_interface.AbstractStreamTransport) -> None:
         """
